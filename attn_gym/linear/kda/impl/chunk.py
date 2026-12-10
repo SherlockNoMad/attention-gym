@@ -30,6 +30,7 @@ from attn_gym.linear.kda.fwd.triton.chunk_delta_h import (
 )
 from attn_gym.linear.kda.fwd.triton.chunk_gla_fwd_o import chunk_gla_fwd_o_gk
 from attn_gym.linear.kda.fwd.triton.recompute_w_u import recompute_w_u_fwd_triton
+from attn_gym.linear.kda.stage_ops import BackwardPhases
 from attn_gym.linear.kda.validation import validate_output_chunk_grid
 from attn_gym.linear.types import StateCheckpoints
 
@@ -622,6 +623,7 @@ def _finish_chunk_kda_bwd(
     scale: float,
     fastmath: bool,
     autotune: bool,
+    phases: BackwardPhases | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -630,11 +632,20 @@ def _finish_chunk_kda_bwd(
     torch.Tensor,
     torch.Tensor | None,
 ]:
-    """Finish local gradients while releasing prepared tensors at their last use."""
+    """Finish local gradients while releasing prepared tensors at their last use.
+
+    ``phases`` replaces the three launchers with callables of the same signatures; the staged
+    handle passes their registered operators (``attn_gym.linear.kda.stage_ops``).
+    """
+    if phases is None:
+        # Resolved per call, like the direct launcher calls this replaces.
+        phases = BackwardPhases(
+            chunk_kda_bwd_delta_h_triton, chunk_kda_bwd_wy_triton, chunk_kda_bwd_intra_triton
+        )
     assert prepared.aqk is not None and prepared.akk is not None
     assert prepared.qg is not None and prepared.kg is not None and prepared.w is not None
     with profiler_range("kda/triton/backward_delta_h"):
-        dh, d_initial_state, dv = chunk_kda_bwd_delta_h_triton(
+        dh, d_initial_state, dv = phases.delta_h(
             prepared.qg,
             prepared.kg,
             prepared.w,
@@ -651,7 +662,7 @@ def _finish_chunk_kda_bwd(
 
     assert prepared.v_new is not None and prepared.h is not None
     with profiler_range("kda/triton/backward_wy_dqkg"):
-        dq, dk, dv, dg, db, dAkk = chunk_kda_bwd_wy_triton(
+        dq, dk, dv, dg, db, dAkk = phases.wy(
             q,
             k,
             v,
@@ -672,7 +683,7 @@ def _finish_chunk_kda_bwd(
 
     assert prepared.d_aqk is not None
     with profiler_range("kda/triton/backward_intra"):
-        dq, dk, dg, db = chunk_kda_bwd_intra_triton(
+        dq, dk, dg, db = phases.intra(
             q,
             k,
             g,
@@ -689,6 +700,216 @@ def _finish_chunk_kda_bwd(
         )
     prepared.d_aqk = None
     return dq, dk, dv, dg, db, d_initial_state
+
+
+# Implementations of the staged handles' operators (``attn_gym.linear.kda.stage_ops``). Each
+# restores the chunk schedule from its offsets, as the handles built it from the span's shape.
+
+
+def _staged_metadata(
+    tokens: int, cu_seqlens: torch.Tensor | None, chunk_offsets: torch.Tensor | None
+) -> RaggedChunkMetadata | None:
+    if cu_seqlens is None:
+        return None
+    assert chunk_offsets is not None
+    return RaggedChunkMetadata.from_offsets(cu_seqlens, chunk_offsets, tokens, _CHUNK_SIZE)
+
+
+def _staged_fwd_factors_cuda(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cumulative_gate: torch.Tensor,
+    beta: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    chunk_offsets: torch.Tensor | None,
+    scale: float,
+    autotune: bool,
+    schedule: str,
+    fastmath: bool,
+) -> ChunkKDAFactors:
+    return _prepare_chunk_kda_fwd(
+        q,
+        k,
+        v,
+        cumulative_gate,
+        beta,
+        _staged_metadata(q.shape[1], cu_seqlens, chunk_offsets),
+        scale=scale,
+        autotune=autotune,
+        schedule=ScheduleRequest(schedule),
+        fastmath=fastmath,
+    )
+
+
+def _staged_fwd_run(
+    q: torch.Tensor,
+    cumulative_gate: torch.Tensor,
+    w: torch.Tensor,
+    u: torch.Tensor,
+    kg: torch.Tensor,
+    aqk: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    chunk_offsets: torch.Tensor | None,
+    scale: float,
+    autotune: bool,
+    schedule: str,
+    fastmath: bool,
+    *,
+    output_final_state: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    # The recurrence and the output composition read no ``akk``.
+    factors = ChunkKDAFactors(w, u, kg, aqk, None)  # type: ignore[arg-type]
+    return _finish_chunk_kda_fwd(
+        q,
+        cumulative_gate,
+        factors,
+        initial_state,
+        _staged_metadata(q.shape[1], cu_seqlens, chunk_offsets),
+        scale=scale,
+        output_final_state=output_final_state,
+        autotune=autotune,
+        schedule=ScheduleRequest(schedule),
+        fastmath=fastmath,
+    )
+
+
+def _staged_fwd_run_cuda(*args) -> torch.Tensor:
+    return _staged_fwd_run(*args, output_final_state=False)[0]
+
+
+def _staged_fwd_run_with_state_cuda(*args) -> tuple[torch.Tensor, torch.Tensor]:
+    output, final_state = _staged_fwd_run(*args, output_final_state=True)
+    assert final_state is not None
+    return output, final_state
+
+
+def _staged_bwd_prepare_shared(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cumulative_gate: torch.Tensor,
+    beta: torch.Tensor,
+    aqk: torch.Tensor | None,
+    akk: torch.Tensor | None,
+    d_output: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    chunk_offsets: torch.Tensor | None,
+    scale: float,
+    autotune: bool,
+    schedule: str,
+    fastmath: bool,
+) -> tuple[torch.Tensor, ...]:
+    prepared = _prepare_chunk_kda_bwd(
+        q,
+        k,
+        v,
+        cumulative_gate,
+        beta,
+        aqk,
+        akk,
+        d_output,
+        initial_state,
+        _staged_metadata(q.shape[1], cu_seqlens, chunk_offsets),
+        scale=scale,
+        chunk_size=_CHUNK_SIZE,
+        autotune=autotune,
+        schedule=ScheduleRequest(schedule),
+        fastmath=fastmath,
+    )
+    return (
+        prepared.aqk,
+        prepared.akk,
+        prepared.w,
+        prepared.qg,
+        prepared.kg,
+        prepared.h,
+        prepared.v_new,
+        prepared.d_aqk,
+    )
+
+
+def _staged_bwd_prepare_cuda(q, k, v, cumulative_gate, beta, aqk, akk, *args):
+    # The tape's factors are inputs; returning them would alias.
+    return _staged_bwd_prepare_shared(q, k, v, cumulative_gate, beta, aqk, akk, *args)[2:]
+
+
+def _staged_bwd_prepare_recompute_cuda(q, k, v, cumulative_gate, beta, *args):
+    return _staged_bwd_prepare_shared(q, k, v, cumulative_gate, beta, None, None, *args)
+
+
+def _staged_bwd_delta_h(
+    qg, kg, w, d_output, aqk, cumulative_gate, initial_state, d_final_state, cu_seqlens,
+    chunk_offsets, scale, fastmath,
+):  # fmt: skip
+    return chunk_kda_bwd_delta_h_triton(
+        qg,
+        kg,
+        w,
+        d_output,
+        aqk,
+        gk=cumulative_gate,
+        initial_state=initial_state,
+        d_final_state=d_final_state,
+        scale=scale,
+        metadata=_staged_metadata(qg.shape[1], cu_seqlens, chunk_offsets),
+        fastmath=fastmath,
+    )
+
+
+def _staged_bwd_delta_h_cuda(qg, kg, w, d_output, aqk, cumulative_gate, *args):
+    dh, _, dv = _staged_bwd_delta_h(qg, kg, w, d_output, aqk, cumulative_gate, None, *args)
+    return dh, dv
+
+
+def _staged_bwd_delta_h_with_state_grad_cuda(*args):
+    dh, d_initial_state, dv = _staged_bwd_delta_h(*args)
+    return dh, dv, d_initial_state
+
+
+def _staged_bwd_wy_cuda(
+    q, k, v, v_new, cumulative_gate, beta, akk, h, d_output, dh, dv, cu_seqlens, chunk_offsets,
+    scale, fastmath,
+):  # fmt: skip
+    return chunk_kda_bwd_wy_triton(
+        q,
+        k,
+        v,
+        v_new,
+        cumulative_gate,
+        beta,
+        akk,
+        h,
+        d_output,
+        dh,
+        dv,
+        _staged_metadata(q.shape[1], cu_seqlens, chunk_offsets),
+        scale=scale,
+        fastmath=fastmath,
+    )
+
+
+def _staged_bwd_intra_cuda(
+    q, k, cumulative_gate, beta, d_aqk, d_akk, dq, dk, dbeta, dgate, cu_seqlens, chunk_offsets,
+    autotune, fastmath,
+):  # fmt: skip
+    return chunk_kda_bwd_intra_triton(
+        q,
+        k,
+        cumulative_gate,
+        beta,
+        d_aqk,
+        d_akk,
+        dq,
+        dk,
+        dbeta,
+        dgate,
+        _staged_metadata(q.shape[1], cu_seqlens, chunk_offsets),
+        autotune=autotune,
+        fastmath=fastmath,
+    )
 
 
 def chunk_kda_bwd(

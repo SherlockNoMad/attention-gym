@@ -5,7 +5,6 @@ kernels on every CUDA architecture of capability 8.0 or newer.
 """
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
 
 from attn_gym._backends.arch import get_device_properties
 from attn_gym.linear._delta_rule.triton.work_items import compose_work_items, work_table
@@ -47,7 +46,6 @@ def _configure_allocator(device: torch.device, capability: tuple[int, int]) -> N
             configure_triton_allocator()
 
 
-@torch.compiler.disable
 def build_state_summaries(
     kg: torch.Tensor,
     w: torch.Tensor,
@@ -109,13 +107,6 @@ def build_state_summaries(
         f"bounds must have shape [R, 2] with R > 0, got {tuple(bounds.shape)}"
     )
     assert bounds.dtype == torch.int32, f"bounds must be int32, got {bounds.dtype}"
-
-    if isinstance(kg, FakeTensor):
-        raise TypeError(
-            "build_state_summaries does not support torch.export; run the context-parallel "
-            "summary eagerly or under CUDA Graph capture"
-        )
-
     assert kg.is_cuda, "build_state_summaries requires CUDA tensors"
     device = kg.device
     for name, tensor in (
@@ -127,9 +118,23 @@ def build_state_summaries(
     ):
         assert tensor.device == device, f"{name} must be on {device}, got {tensor.device}"
         assert tensor.is_contiguous(), f"{name} must be contiguous, got strides {tensor.stride()}"
+    if bounds.shape[0] > MAX_RANGES:
+        raise ValueError(f"at most {MAX_RANGES} ranges per launch, got {bounds.shape[0]}")
+    return _state_summaries_op(kg, w, u, cumulative_gate, bounds, fastmath)
+
+
+def _state_summaries_cuda(
+    kg: torch.Tensor,
+    w: torch.Tensor,
+    u: torch.Tensor,
+    cumulative_gate: torch.Tensor,
+    bounds: torch.Tensor,
+    fastmath: bool,
+) -> torch.Tensor:
+    """Launch ``build_state_summaries`` on inputs it validated."""
+    tokens, heads = kg.shape[1:3]
     ranges = bounds.shape[0]
-    if ranges > MAX_RANGES:
-        raise ValueError(f"at most {MAX_RANGES} ranges per launch, got {ranges}")
+    device = kg.device
     properties = get_device_properties(device)
     capability = (properties.major, properties.minor)
     if capability < (8, 0):
@@ -164,7 +169,6 @@ def build_state_summaries(
     return compose_work_items(partials, range_ids, ranges, reverse=False)
 
 
-@torch.compiler.disable
 def build_state_grad_summaries(
     qg: torch.Tensor,
     kg: torch.Tensor,
@@ -231,13 +235,6 @@ def build_state_grad_summaries(
         f"bounds must have shape [R, 2] with R > 0, got {tuple(bounds.shape)}"
     )
     assert bounds.dtype == torch.int32, f"bounds must be int32, got {bounds.dtype}"
-
-    if isinstance(qg, FakeTensor):
-        raise TypeError(
-            "build_state_grad_summaries does not support torch.export; run the context-parallel "
-            "summary eagerly or under CUDA Graph capture"
-        )
-
     assert qg.is_cuda, "build_state_grad_summaries requires CUDA tensors"
     device = qg.device
     inputs = (
@@ -252,9 +249,26 @@ def build_state_grad_summaries(
     for name, tensor in inputs:
         assert tensor.device == device, f"{name} must be on {device}, got {tensor.device}"
         assert tensor.is_contiguous(), f"{name} must be contiguous, got strides {tensor.stride()}"
+    if bounds.shape[0] > MAX_RANGES:
+        raise ValueError(f"at most {MAX_RANGES} ranges per launch, got {bounds.shape[0]}")
+    return _state_grad_summaries_op(qg, kg, w, dout, Aqk, cumulative_gate, scale, bounds, fastmath)
+
+
+def _state_grad_summaries_cuda(
+    qg: torch.Tensor,
+    kg: torch.Tensor,
+    w: torch.Tensor,
+    dout: torch.Tensor,
+    Aqk: torch.Tensor,
+    cumulative_gate: torch.Tensor,
+    scale: float,
+    bounds: torch.Tensor,
+    fastmath: bool,
+) -> torch.Tensor:
+    """Launch ``build_state_grad_summaries`` on inputs it validated."""
+    tokens, heads = qg.shape[1:3]
     ranges = bounds.shape[0]
-    if ranges > MAX_RANGES:
-        raise ValueError(f"at most {MAX_RANGES} ranges per launch, got {ranges}")
+    device = qg.device
     properties = get_device_properties(device)
     capability = (properties.major, properties.minor)
     if capability < (8, 0):
@@ -290,3 +304,44 @@ def build_state_grad_summaries(
     )
     # The cotangent flows through the later item first.
     return compose_work_items(partials, range_ids, ranges, reverse=True)
+
+
+# NOTE [Summaries are registered operators]
+# The summaries plan their work on the host from the device's SM count and launch raw Triton, so
+# graph tracers (``make_fx``, ``torch.compile``) must see them as one opaque operator each. The
+# public wrappers above validate shapes on real or fake tensors and call these operators.
+torch.library.define(
+    "attn_gym::delta_rule_state_summaries",
+    "(Tensor kg, Tensor w, Tensor u, Tensor cumulative_gate, Tensor bounds, bool fastmath)"
+    " -> Tensor",
+)
+torch.library.define(
+    "attn_gym::delta_rule_state_grad_summaries",
+    "(Tensor qg, Tensor kg, Tensor w, Tensor dout, Tensor Aqk, Tensor cumulative_gate,"
+    " float scale, Tensor bounds, bool fastmath) -> Tensor",
+)
+torch.library.impl("attn_gym::delta_rule_state_summaries", "CUDA", _state_summaries_cuda)
+torch.library.impl("attn_gym::delta_rule_state_grad_summaries", "CUDA", _state_grad_summaries_cuda)
+
+
+def _summaries_fake(keys: torch.Tensor, values: torch.Tensor, bounds: torch.Tensor):
+    heads, key_dim = keys.shape[2:]
+    return keys.new_empty(
+        (bounds.shape[0], heads, values.shape[-1] + key_dim, key_dim), dtype=torch.float32
+    )
+
+
+@torch.library.register_fake("attn_gym::delta_rule_state_summaries")
+def _state_summaries_fake(kg, w, u, cumulative_gate, bounds, fastmath):
+    del w, cumulative_gate, fastmath
+    return _summaries_fake(kg, u, bounds)
+
+
+@torch.library.register_fake("attn_gym::delta_rule_state_grad_summaries")
+def _state_grad_summaries_fake(qg, kg, w, dout, Aqk, cumulative_gate, scale, bounds, fastmath):
+    del kg, w, Aqk, cumulative_gate, scale, fastmath
+    return _summaries_fake(qg, dout, bounds)
+
+
+_state_summaries_op = torch.ops.attn_gym.delta_rule_state_summaries.default
+_state_grad_summaries_op = torch.ops.attn_gym.delta_rule_state_grad_summaries.default

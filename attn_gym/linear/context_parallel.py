@@ -622,11 +622,62 @@ def _checkpoint_links(
 
 
 def _all_gather_slots(local_slots: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
-    """Gather every rank's ``[slots, ...]`` buffer into ``[world, slots, ...]``."""
-    gathered = local_slots.new_empty(dist.get_world_size(group), *local_slots.shape)
+    """Gather every rank's ``[slots, ...]`` buffer into ``[world, slots, ...]``.
+
+    A functional collective, so graph tracers (``make_fx``, ``torch.compile``) record it.
+    """
     with profiler_range("cp/all_gather"):
-        dist.all_gather_single(gathered, local_slots, group=group)
-    return gathered
+        gathered = all_gather_single(local_slots, gather_dim=0, group=group)
+    return gathered.unflatten(0, (-1, local_slots.shape[0]))
+
+
+# The folds read gathered slots by device indices, so they are registered operators with
+# fakes: graph tracers record them instead of launching Triton on fake tensors.
+torch.library.define("attn_gym::delta_rule_fold_slots", "(Tensor maps, Tensor sources) -> Tensor")
+torch.library.define(
+    "attn_gym::delta_rule_fold_slots_linked",
+    "(Tensor maps, Tensor sources, Tensor links) -> Tensor",
+)
+
+
+def _fold_slots_cuda(maps: torch.Tensor, sources: torch.Tensor) -> torch.Tensor:
+    from attn_gym.linear._delta_rule.triton.fold_slots import fold_slots_fused
+
+    return fold_slots_fused(maps, sources)
+
+
+def _fold_slots_linked_cuda(
+    maps: torch.Tensor, sources: torch.Tensor, links: torch.Tensor
+) -> torch.Tensor:
+    from attn_gym.linear._delta_rule.triton.fold_slots import fold_slots_linked
+
+    return fold_slots_linked(maps, sources, links)
+
+
+torch.library.impl("attn_gym::delta_rule_fold_slots", "CUDA", _fold_slots_cuda)
+torch.library.impl("attn_gym::delta_rule_fold_slots_linked", "CUDA", _fold_slots_linked_cuda)
+
+
+def _fold_slots_fake_common(maps: torch.Tensor, sources: torch.Tensor) -> torch.Tensor:
+    _, heads, packed, key_dim = maps.shape
+    return maps.new_empty((sources.shape[0], heads, packed - key_dim, key_dim))
+
+
+@torch.library.register_fake("attn_gym::delta_rule_fold_slots")
+def _fold_slots_fake(maps: torch.Tensor, sources: torch.Tensor) -> torch.Tensor:
+    return _fold_slots_fake_common(maps, sources)
+
+
+@torch.library.register_fake("attn_gym::delta_rule_fold_slots_linked")
+def _fold_slots_linked_fake(
+    maps: torch.Tensor, sources: torch.Tensor, links: torch.Tensor
+) -> torch.Tensor:
+    del links
+    return _fold_slots_fake_common(maps, sources)
+
+
+_fold_slots_op = torch.ops.attn_gym.delta_rule_fold_slots.default
+_fold_slots_linked_op = torch.ops.attn_gym.delta_rule_fold_slots_linked.default
 
 
 def fold_slots(gathered: torch.Tensor, sources: torch.Tensor) -> torch.Tensor:
@@ -638,17 +689,13 @@ def fold_slots(gathered: torch.Tensor, sources: torch.Tensor) -> torch.Tensor:
     grid is fixed by ``rows`` and ``L``, so it is CUDA Graph capturable and replays across
     layouts.
     """
-    from attn_gym.linear._delta_rule.triton.fold_slots import fold_slots_fused
-
-    return fold_slots_fused(gathered.flatten(0, 1), sources)
+    return _fold_slots_op(gathered.flatten(0, 1), sources)
 
 
 def _fold_routed_slots(
     gathered: torch.Tensor, sources: torch.Tensor, links: torch.Tensor
 ) -> torch.Tensor:
-    from attn_gym.linear._delta_rule.triton.fold_slots import fold_slots_linked
-
-    return fold_slots_linked(gathered.flatten(0, 1), sources, links)
+    return _fold_slots_linked_op(gathered.flatten(0, 1), sources, links)
 
 
 def _scatter_folds(folded: torch.Tensor, sources: torch.Tensor) -> torch.Tensor:

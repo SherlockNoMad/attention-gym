@@ -571,8 +571,9 @@ def test_affine_summaries_are_invariant_to_shard_boundaries(dtype, boundaries):
     )
 
 
-def test_affine_summaries_reject_torch_export_instead_of_emitting_empty_outputs():
-    """Fail capture explicitly until the launchers become registered graph operators."""
+def test_affine_summaries_export_as_registered_operators():
+    """Graph capture records each summary as its operator, not the empty outputs a launcher
+    returns on fake tensors, and the captured program reproduces the eager bits."""
 
     class ForwardSummary(torch.nn.Module):
         def forward(self, kg, w, u, cumulative_gate):
@@ -580,24 +581,21 @@ def test_affine_summaries_reject_torch_export_instead_of_emitting_empty_outputs(
 
     class ReverseSummary(torch.nn.Module):
         def forward(self, qg, kg, w, dout, aqk, cumulative_gate):
-            return build_state_grad_summary(
-                qg,
-                kg,
-                w,
-                dout,
-                aqk,
-                cumulative_gate,
-                128**-0.5,
-            )
+            return build_state_grad_summary(qg, kg, w, dout, aqk, cumulative_gate, 128**-0.5)
 
-    shape = (1, 64, 1, 128)
-    x = torch.zeros(shape, dtype=torch.bfloat16, device="cuda")
-    gate = torch.zeros(shape, dtype=torch.float32, device="cuda")
-    aqk = torch.zeros(1, 64, 1, 64, dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(TypeError, match="does not support torch.export"):
-        torch.export.export(ForwardSummary(), (x, x, x, gate), strict=False)
-    with pytest.raises(TypeError, match="does not support torch.export"):
-        torch.export.export(ReverseSummary(), (x, x, x, x, aqk, gate), strict=False)
+    qg, kg, w, u, dout, aqk, gate = make_summary_inputs(41)
+    for module, args, op in (
+        (ForwardSummary(), (kg, w, u, gate), torch.ops.attn_gym.delta_rule_state_summaries),
+        (
+            ReverseSummary(),
+            (qg, kg, w, dout, aqk, gate),
+            torch.ops.attn_gym.delta_rule_state_grad_summaries,
+        ),
+    ):
+        program = torch.export.export(module, args, strict=False)
+        targets = [node.target for node in program.graph.nodes if node.op == "call_function"]
+        assert op.default in targets
+        assert torch.equal(program.module()(*args), module(*args))
 
 
 def test_scalar_gate_summaries_match_expanded_gates_across_token_counts(triton_compiles):

@@ -51,9 +51,11 @@ from typing import NamedTuple
 import torch
 import triton
 import triton.language as tl
+from torch.fx.experimental.symbolic_shapes import guard_int
 
 from attn_gym._backends.cute.utils import initialized_cuda_device, requires_int64_abi
 from attn_gym._backends.triton.utils import launch_addressed, offset_strides
+from attn_gym.linear._delta_rule.staged_ops import plan_op, summary_rows_op
 from attn_gym.linear._delta_rule.triton.group_sum import group_sum
 
 from .. import (
@@ -66,7 +68,7 @@ from .. import (
     kda_prefill,
     kda_recompute,
 )
-from ..common import GDN_B_T, KDA_B_T, TORCH_NAMES, chunk_series_rows
+from ..common import GDN_B_T, KDA_B_T, TORCH_NAMES, WORK_ITEM_FIELDS, chunk_series_rows
 from ..kda_common import operand_dtypes
 from ..ragged import new_tma_slots
 from . import summary
@@ -235,33 +237,68 @@ class _Variant(NamedTuple):
 
     cost: SummaryCost
     chunk: int  # tokens per summary chunk
+    name: str  # ``delta_rule_warpdrive_plan``'s ``variant``
 
 
-KDA = _Variant(KDA_SUMMARY_COST, KDA_B_T)
-GDN = _Variant(GDN_SUMMARY_COST, GDN_B_T)
+KDA = _Variant(KDA_SUMMARY_COST, KDA_B_T, "kda")
+GDN = _Variant(GDN_SUMMARY_COST, GDN_B_T, "gdn")
+_VARIANTS = {variant.name: variant for variant in (KDA, GDN)}
+
+
+def _span(variant: _Variant, tokens: int, sequences: int, heads: int, device) -> int:
+    """The plan's chunks per piece, 0 when uncut. The split search needs concrete sizes, so a
+    traced call with symbolic sizes specializes on them."""
+    tokens, sequences, heads = (guard_int(size) for size in (tokens, sequences, heads))
+    return summary.summary_span(
+        tokens, sequences, heads, device, b_t=variant.chunk, cost=variant.cost
+    )
 
 
 def plan(variant: _Variant, v: torch.Tensor, cu_seqlens: torch.Tensor) -> _Launch | None:
     """The split plan of the summaries over every sequence of packed ``v`` ``[T, H, V]``, None
     when they run uncut. A forward resolves it once and its tape keeps it (:func:`plan_tables`,
-    :func:`restore_plan`), so the backward's summaries and staged passes run the same pieces."""
+    :func:`restore_plan`), so the backward's summaries and staged passes run the same pieces.
+    Whether to split is a host function of the shapes; the planner is a registered operator."""
     tokens, heads, _ = v.shape
-    sequences = cu_seqlens.shape[0] - 1
+    if not _span(variant, tokens, cu_seqlens.shape[0] - 1, heads, cu_seqlens.device):
+        return None
+    return plan_from_tables(*plan_op(cu_seqlens, v, variant.name))
+
+
+def plan_capacity(variant: str, tokens: int, sequences: int, heads: int, device) -> int:
+    """The pieces :func:`plan` sizes its tables for, without planning (for fakes)."""
+    selected = _VARIANTS[variant]
+    span = _span(selected, tokens, sequences, heads, device)
+    return _Launch.capacity(guard_int(tokens), guard_int(sequences), selected.chunk, span)
+
+
+def _plan_tables_cuda(
+    cu_seqlens: torch.Tensor, v: torch.Tensor, variant: str
+) -> tuple[torch.Tensor, ...]:
+    """``delta_rule_warpdrive_plan``: the split plan's tables, which :func:`plan` requested."""
+    selected = _VARIANTS[variant]
+    tokens, heads, _ = v.shape
     with initialized_cuda_device(v):
-        device = cu_seqlens.device
-        span = summary.summary_span(
-            tokens, sequences, heads, device, b_t=variant.chunk, cost=variant.cost
+        launch = _Launch.prepare(
+            cu_seqlens, tokens, heads, None, selected.chunk, selected.cost, destinations=True
         )
-        if not span:
-            return None
-        return _Launch.prepare(
-            cu_seqlens, tokens, heads, None, variant.chunk, variant.cost, destinations=True
-        )
+    assert launch.split, "plan requests tables only for a split plan"
+    return launch.saved()
 
 
 def plan_tables(launch: _Launch | None) -> tuple[torch.Tensor | None, ...]:
     """A tape's ``plan_work_items, plan_work_count, plan_cu_pieces, plan_main_rows``."""
     return (None,) * 4 if launch is None else launch.saved()
+
+
+def plan_from_tables(
+    work_items: torch.Tensor,
+    work_count: torch.Tensor,
+    cu_pieces: torch.Tensor,
+    main_rows: torch.Tensor,
+) -> _Launch:
+    """The split plan whose tables :func:`plan_tables` returned, with its own counters."""
+    return _Launch.restore(work_items, work_count, cu_pieces, main_rows)
 
 
 def restore_plan(tape: NamedTuple, *, batch_invariant: bool) -> _Launch | None:
@@ -274,12 +311,12 @@ def restore_plan(tape: NamedTuple, *, batch_invariant: bool) -> _Launch | None:
         )
     if tape.plan_work_items is None:
         return None
-    return _Launch.restore(
+    return plan_from_tables(
         tape.plan_work_items, tape.plan_work_count, tape.plan_cu_pieces, tape.plan_main_rows
     )
 
 
-def _launchable(variant: _Variant, launch: _Launch | None, *operands: torch.Tensor) -> bool:
+def launchable(variant: _Variant, launch: _Launch | None, *operands: torch.Tensor) -> bool:
     """Whether the staged passes can run the split ``launch`` over ``(q, k, v, gate, beta)``:
     their standalone launches compile 32-bit offsets only, for the operands and for the plan's
     own buffers (checkpoints, piece maps). Forward and backward decide on the same operands; a
@@ -371,7 +408,7 @@ def forward_pieces(
     """Piece maps of the forward's ``launch`` (:func:`plan`) for packed ``[T, H, D]`` operands
     (natural-log FP32 channel gate, FP32 beta), None when the staged passes cannot run it.
     Use the operand precision requested for the local forward."""
-    if not _launchable(KDA, launch, q, k, v, gate, beta):
+    if not launchable(KDA, launch, q, k, v, gate, beta):
         return None
 
     def summarize(bias: torch.Tensor, transition: torch.Tensor) -> None:
@@ -504,7 +541,7 @@ def backward_pieces(
     operands from FP32 ``[N, H, V, K]`` entry states (zero when None), None when the staged
     passes cannot run it. Pass the forward's precision so the summaries, checkpoints and
     local gradients use the same rounded operands as :func:`forward_pieces`."""
-    if not _launchable(KDA, launch, q, k, v, gate, beta):
+    if not launchable(KDA, launch, q, k, v, gate, beta):
         return None
     assert not requires_int64_abi(d_output)
     _check_entry(initial_state, cu_seqlens, k, v)
@@ -621,7 +658,7 @@ def gdn_forward_pieces(
 ) -> ForwardPieces | None:
     """:func:`forward_pieces` for GDN: ``q``/``k`` ``[T, HK, K]``, ``v`` ``[T, H, V]``, FP32
     natural-log ``gate`` and ``beta`` ``[T, H]``."""
-    if not _launchable(GDN, launch, q, k, v, gate, beta):
+    if not launchable(GDN, launch, q, k, v, gate, beta):
         return None
     tinv = summary._gdn_tinv(k, gate, beta, launch.cu_pieces)
     items = (launch.work_items, launch.work_count)
@@ -682,7 +719,7 @@ def gdn_backward_pieces(
 ) -> BackwardPieces | None:
     """:func:`backward_pieces` for GDN: ``q``/``k`` ``[T, HK, K]``, ``v``/``d_output`` ``[T, H,
     V]``, FP32 natural-log ``gate`` and ``beta`` ``[T, H]``."""
-    if not _launchable(GDN, launch, q, k, v, gate, beta):
+    if not launchable(GDN, launch, q, k, v, gate, beta):
         return None
     assert not requires_int64_abi(d_output)
     _check_entry(initial_state, cu_seqlens, k, v)
@@ -748,15 +785,24 @@ def gdn_backward_from_pieces(
 
 def gather(pieces: ForwardPieces | BackwardPieces, cu_seqlens, bounds) -> torch.Tensor:
     """The summaries of ``bounds`` rows from the composed maps, a new tensor (see
-    :func:`summary._summary_rows`)."""
+    :func:`summary._summary_rows`), through the registered ``delta_rule_warpdrive_summary_rows``.
+    """
     if bounds is None:
         return pieces.maps.clone()
     summary.validate_bounds(bounds, pieces.maps.device)
-    with initialized_cuda_device(pieces.maps):
-        return summary._summary_rows(pieces.maps, cu_seqlens, bounds)
+    return summary_rows_op(pieces.maps, cu_seqlens, bounds)
+
+
+def _summary_rows_cuda(
+    maps: torch.Tensor, cu_seqlens: torch.Tensor, bounds: torch.Tensor
+) -> torch.Tensor:
+    """``delta_rule_warpdrive_summary_rows``."""
+    with initialized_cuda_device(maps):
+        return summary._summary_rows(maps, cu_seqlens, bounds)
 
 
 __all__ = [
+    "WORK_ITEM_FIELDS",
     "BackwardPieces",
     "ForwardPieces",
     "backward_from_pieces",
@@ -768,7 +814,10 @@ __all__ = [
     "gdn_backward_pieces",
     "gdn_forward_from_pieces",
     "gdn_forward_pieces",
+    "launchable",
     "plan",
+    "plan_capacity",
+    "plan_from_tables",
     "plan_tables",
     "restore_plan",
 ]

@@ -9,6 +9,7 @@ from functools import cache
 from typing import NamedTuple
 
 import torch
+from torch._subclasses.fake_tensor import is_fake
 
 TMA_ALIGNMENT_BYTES = 16
 _CUTE_DTYPES = {
@@ -79,6 +80,18 @@ def requires_int64_abi(*tensors: torch.Tensor | None) -> bool:
     return False
 
 
+def _base_address(tensor: torch.Tensor) -> int:
+    """The tensor's first element address, as far as alignment checks can know it.
+
+    A fake tensor has no storage. Tracing assumes the base of an allocator block, which the CUDA
+    caching allocator aligns to 512 bytes, so only the storage offset, which fake tensors track,
+    can misalign it.
+    """
+    if is_fake(tensor):
+        return tensor.storage_offset() * tensor.element_size()
+    return tensor.data_ptr()
+
+
 def tensor_supports_contiguous_dim(
     tensor: torch.Tensor,
     *,
@@ -98,7 +111,7 @@ def tensor_supports_contiguous_dim(
     element_size = tensor.element_size()
     return (
         tensor.stride(dim) == 1
-        and tensor.data_ptr() % alignment_bytes == 0
+        and _base_address(tensor) % alignment_bytes == 0
         and all(
             index == dim or stride * element_size % alignment_bytes == 0
             for index, stride in enumerate(tensor.stride())

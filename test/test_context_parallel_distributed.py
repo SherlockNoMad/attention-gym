@@ -23,7 +23,11 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.distributed._functional_collectives import all_gather_single
+from torch.fx.experimental.proxy_tensor import make_fx
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
+from torch.utils import _pytree as pytree
 
 pytest.importorskip("cutlass")
 
@@ -380,6 +384,87 @@ def _spawn(target, args: tuple) -> None:
 def test_context_parallel_matches_unsharded_op_on_two_ranks(op_name):
     """One spawn per op covers every loss structure and table; a failure names each failing case."""
     _spawn(_rank_main, (op_name,))
+
+
+# Tracers such as torchtitan's GraphTrainer trace the recipe's forward and backward with make_fx
+# on fake tensors and run the graph: every stage must be a recorded operator and the slot exchange
+# a functional collective. "long-document" splits warpdrive's summaries into pieces.
+TRACE_TABLES = {
+    **{name: TABLES[name] for name in ("zigzag", "one-document", "uneven")},
+    "long-document": ((0, 3000, 3100), [[(0, 1500)], [(1500, 3100)]]),
+}
+
+
+def _traceable_step(cp, spec):
+    """One CP forward and backward over the flat leaves of ``spec``, the function traced."""
+
+    def step(*flat):
+        span, d_span, d_exit, routing = pytree.tree_unflatten(list(flat), spec)
+        span = [t.detach().requires_grad_() for t in span]
+        output, exit_states = cp(*span, routing=routing, group=dist.group.WORLD)
+        grads = torch.autograd.grad((output, exit_states), span, grad_outputs=(d_span, d_exit))
+        return output.detach(), exit_states.detach(), *grads
+
+    return step
+
+
+def _trace_main(cp_rank: int, world: int, port: int, op_name: str) -> None:
+    """Trace each table's step on fake tensors, run the graph, and compare it to eager bit for bit.
+
+    Tracing issues no collective, and every case runs its graph before its first assertion
+    (NOTE [Collectives Before Assertions]).
+    """
+    cp = OPS[op_name][1]
+    names = ("output", "exit_states", "dq", "dk", "dv", "dgate", "dbeta")
+    with _process_group(cp_rank, world, port) as device:
+        failures = {}
+        for table, (cu_seqlens, fragments) in TRACE_TABLES.items():
+            generator = torch.Generator(device=device).manual_seed(0)
+            operands, d_output, d_final = _sample(
+                op_name, cu_seqlens[-1], len(cu_seqlens) - 1, generator
+            )
+            plan = ContextParallelPlan.from_fragments(cu_seqlens, fragments, cp_rank)
+            ids = plan.global_token_ids(device)
+            d_exit = _exit_cotangent(plan, d_final, len(plan.subsequences))
+            leaves, spec = pytree.tree_flatten(
+                ([t[:, ids] for t in operands], d_output[:, ids], d_exit, plan.routing(device))
+            )
+
+            step = _traceable_step(cp, spec)
+            expected = step(*leaves)
+            fake_mode = FakeTensorMode(allow_non_fake_inputs=True, shape_env=ShapeEnv())
+            fakes = [
+                fake_mode.from_tensor(leaf, static_shapes=True)
+                if isinstance(leaf, torch.Tensor)
+                else leaf
+                for leaf in leaves
+            ]
+            with fake_mode, torch.autograd.set_multithreading_enabled(False):
+                graph = make_fx(step)(*fakes)
+            with torch.no_grad():
+                actual = graph(*leaves)
+            gathers = [
+                node
+                for node in graph.graph.nodes
+                if node.target is torch.ops._c10d_functional.all_gather_into_tensor.default
+            ]
+            try:
+                assert len(gathers) == 2, f"expected one slot gather per direction: {gathers}"
+                for name, got, want in zip(names, actual, expected, strict=True):
+                    assert torch.equal(got, want), f"{name} differs from eager"
+            except AssertionError as error:
+                failures[table] = str(error)
+        assert not failures, "\n".join(f"{case}: {message}" for case, message in failures.items())
+
+
+@pytest.mark.skipif(
+    torch.cuda.device_count() < 2, reason="tracing NCCL collectives needs two GPUs"
+)
+@pytest.mark.parametrize(
+    "op_name", ["kda", pytest.param("kda-warpdrive", marks=requires_warpdrive)]
+)
+def test_traced_context_parallel_kda_matches_eager_bitwise(op_name):
+    _spawn(_trace_main, (op_name,))
 
 
 # One 384-token stream under three document layouts and three fragment tables (zig-zag, contiguous,

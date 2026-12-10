@@ -78,7 +78,11 @@ def _assert_bitwise_equal(actual: torch.Tensor, expected: torch.Tensor) -> None:
 
 def _forbid_fused_factors(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fail if a staged handle materializes fused WY factors on a native-summary path."""
-    for name in ("_prepare_chunk_kda_fwd", "_prepare_chunk_kda_bwd"):
+    for name in (
+        "staged_fwd_factors_op",
+        "staged_bwd_prepare_op",
+        "staged_bwd_prepare_recompute_op",
+    ):
         monkeypatch.setattr(
             f"attn_gym.linear.kda.stages.{name}",
             lambda *args, **kwargs: pytest.fail("native summaries must not prepare fused factors"),

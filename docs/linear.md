@@ -1208,8 +1208,11 @@ op on the same stream, but they are as close to FP64 as the public op's and depe
 the bounds nor on whether `run` comes before the summaries (`test/test_wd_staged_pieces.py`).
 GDN's warpdrive kernels chunk at 64 tokens like the fused ones; sharded GDN matches the FP32
 reference as closely as unsharded warpdrive and fused CP do (`test/test_delta_rule_stages.py`).
-The staged handles and this recipe are eager-only; `torch.compile` is not supported through
-them.
+KDA's staged handles and `context_parallel_kda` trace with `make_fx` on fake tensors: every stage
+that launches kernels is a registered operator with a fake (`attn_gym.linear.kda.stage_ops`), and
+the slot exchange is a functional all-gather, so the traced forward and backward reproduce the
+eager bits (`test/test_context_parallel_distributed.py`). GDN's staged handles still launch their
+local passes directly and are eager-only, and `torch.compile` is not supported through either.
 
 ::: attn_gym.linear.context_parallel.context_parallel_chunk
 
